@@ -143,6 +143,9 @@ function requireVerifiedEmail(u) {
   return false;
 }
 
+// Only students (and logged-out visitors) browse and apply. Employers and admins manage from their dashboards.
+function canBrowse() { const u = me(); return !u || u.role === 'student'; }
+
 // ---------- layout ----------
 const BRAND = '<span class="logo-mark">I</span>Internify';
 function navbar() {
@@ -151,7 +154,7 @@ function navbar() {
   const nl = (href, label, extra = '') => `<a href="${href}" class="${cur === href ? 'active' : ''}" ${extra}>${label}</a>`;
   const unread = u ? db.notifications.filter((n) => n.userId === u.id && !n.read).length : 0;
   const links = u
-    ? `${nl('#/dashboard', 'Dashboard')}${nl('#/browse', 'Browse')}
+    ? `${nl('#/dashboard', 'Dashboard')}${u.role === 'student' ? nl('#/browse', 'Browse') : ''}
        ${u.role === 'student' ? nl('#/applications', 'My Applications') : ''}
        ${u.role === 'employer' ? nl('#/post', 'Post a Job') : ''}
        ${u.role === 'admin' ? nl('#/admin', 'Admin Panel') : ''}`
@@ -171,7 +174,7 @@ function footer() {
   return `<footer class="footer"><div class="container foot-grid">
     <div><div class="brand">${BRAND}</div><p>Connecting talent with opportunity.</p>
       <div class="socials"><span>f</span><span>x</span><span>in</span><span>ig</span></div></div>
-    <div><h4>Quick Links</h4><a href="#/">Home</a><a href="#/browse">Internships</a><a href="#/login">Login</a><a href="#/signup">Register</a><a href="#/outbox">Demo inbox (email/SMS)</a></div>
+    <div><h4>Quick Links</h4><a href="#/">Home</a>${canBrowse() ? '<a href="#/browse">Internships</a>' : ''}${me() ? '' : '<a href="#/login">Login</a><a href="#/signup">Register</a>'}<a href="#/outbox">Demo inbox (email/SMS)</a></div>
     <div><h4>Contact</h4><p>✉ contact@internify.example</p><p>☎ +880 1XXX-XXXXXX</p><p>📍 Dhaka, Bangladesh</p></div>
   </div><div class="container foot-bottom">© ${new Date().getFullYear()} Internify. All rights reserved. ·
     <a href="javascript:void(0)" onclick="resetDemo()">Reset demo data</a></div></footer>`;
@@ -190,7 +193,7 @@ function jobCard(j) {
     </div>
     <div class="tags"><span>${esc(j.type)}</span><span>${esc(j.category)}</span><span>📍 ${esc(j.location)}</span><span>⏱ ${esc(j.duration)}</span></div>
     <div class="job-bottom"><div><b>${esc(j.stipend)}</b><small>Apply by ${esc(j.deadline)}</small></div>
-      <a class="btn sm" href="#/job/${j.id}">Apply Now</a></div>
+      <a class="btn sm" href="#/job/${j.id}">${canBrowse() ? 'Apply Now' : 'View'}</a></div>
   </div>`;
 }
 
@@ -202,12 +205,12 @@ function pageHome() {
     <span class="hero-badge"><i></i>${liveJobs().length} live opportunities, updated weekly</span>
     <h1>A Passion For <em>Opportunities</em></h1>
     <p>Internify connects students with employers for internships and jobs — with personalized recommendations, application tracking, and centralized recruitment.</p>
-    <form class="hero-search" onsubmit="heroSearch(event)">
+    ${canBrowse() ? `<form class="hero-search" onsubmit="heroSearch(event)">
       <input id="h-q" placeholder="Job title, skill or company" aria-label="Search opportunities">
       <select id="h-cat" aria-label="Category"><option value="">All categories</option>${CATEGORIES.map((c) => `<option>${c}</option>`).join('')}</select>
       <button class="btn">Search</button>
-    </form>
-    <div class="hero-btns"><a class="btn white" href="#/browse">Browse Internships</a><a class="btn outline-white" href="${me()?.role === 'employer' ? '#/post' : '#/signup?role=employer'}">Post a Job</a></div>
+    </form>` : ''}
+    <div class="hero-btns">${canBrowse() ? '<a class="btn white" href="#/browse">Browse Internships</a>' : '<a class="btn white" href="#/dashboard">Go to Dashboard</a>'}${me()?.role === 'admin' ? '' : `<a class="btn outline-white" href="${me()?.role === 'employer' ? '#/post' : '#/signup?role=employer'}">Post a Job</a>`}</div>
     <div class="hero-stats"><div><b>${liveJobs().length}</b>Live opportunities</div><div><b>${db.users.filter((u) => u.role === 'employer' && u.verified).length}</b>Verified employers</div><div><b>${db.users.filter((u) => u.role === 'student').length}</b>Students</div></div>
   </div></section>
 
@@ -219,14 +222,14 @@ function pageHome() {
       <div class="card svc"><div class="ico">🤝</div><h3>Matching</h3><p>Our smart matching connects students with ideal internship positions based on skills.</p></div>
     </div></div></section>
 
-  <section class="section alt"><div class="container">
+  ${canBrowse() ? `<section class="section alt"><div class="container">
     <span class="eyebrow">Opportunities</span><h2 class="center">Browse our top internship opportunities</h2><p class="center muted">New openings added every week</p>
     <div class="chips center-row" id="home-cats">
       ${['All Categories', ...CATEGORIES].map((c, i) => `<button class="chip ${i === 0 ? 'active' : ''}" onclick="homeFilter('${c}', this)">${c}</button>`).join('')}
     </div>
     <div class="grid3" id="home-jobs">${jobs.slice(0, 6).map(jobCard).join('')}</div>
     <div class="center" style="margin-top:24px"><a class="btn" href="#/browse">View all opportunities →</a></div>
-  </div></section>
+  </div></section>` : ''}
 
   <section class="section" id="how"><div class="container">
     <span class="eyebrow">Simple process</span><h2 class="center">How It Works</h2><p class="center muted">Simple steps to get started</p>
@@ -313,7 +316,7 @@ function pageJob(id) {
   }
   return `<section class="page"><div class="container detail">
     <div class="card">
-      <a href="#/browse" class="muted small">← Back to listings</a>
+      <a href="${canBrowse() ? '#/browse' : '#/dashboard'}" class="muted small">${canBrowse() ? '← Back to listings' : '← Back to dashboard'}</a>
       <div class="job-top big"><div class="logo" style="background:${logoColor(emp.id)}">${esc(emp.name[0])}</div>
         <div><h1>${esc(j.title)}</h1><p class="muted"><a href="#/company/${emp.id}">${esc(emp.name)}</a> ${emp.verified ? '<span class="vbadge">✔ Verified</span>' : '<span class="pill warn">Unverified</span>'}
         ${rating ? `· <span class="stars">★ ${rating.avg}</span> (${rating.count} review${rating.count > 1 ? 's' : ''})` : ''}</p></div></div>
@@ -356,10 +359,6 @@ function pageLogin() {
     </form>
     <p class="small"><a href="#/forgot">Forgot password?</a></p>
     <p class="small">No account? <a href="#/signup">Sign up</a></p>
-    <div class="demo-box"><b>Demo accounts</b> (password: 123456)
-      <button class="chip" onclick="quickLogin('student@internify.com')">🎓 Student</button>
-      <button class="chip" onclick="quickLogin('employer@internify.com')">🏢 Employer</button>
-      <button class="chip" onclick="quickLogin('admin@internify.com')">🛡 Admin</button></div>
   </div></section>`;
 }
 
@@ -376,7 +375,6 @@ function doLogin(e) {
   if (!user) { toast('Invalid email or password.', 'err'); return; }
   loginAs(user);
 }
-function quickLogin(email) { loginAs(db.users.find((u) => u.email === email)); }
 function logout() { localStorage.removeItem(SESSION_KEY); toast('Logged out.'); go('#/'); }
 
 function pageSignup(params) {
@@ -392,7 +390,7 @@ function pageSignup(params) {
       <label>${role === 'employer' ? 'Official email' : 'Email'}</label><input id="s-email" type="email" required>
       ${role === 'student'
         ? `<label>University</label><input id="s-extra" required placeholder="e.g. Green University of Bangladesh">`
-        : `<label>Company website / Facebook page</label><input id="s-extra" required placeholder="https://">`}
+        : `<label>Company website / Facebook page <span class="muted small">(optional)</span></label><input id="s-extra" placeholder="https://">`}
       <label>Mobile number <span class="muted small">(optional, for SMS alerts)</span></label><input id="s-phone" type="tel" placeholder="+8801XXXXXXXXX">
       <label>Password</label><input id="s-pass" type="password" minlength="6" required placeholder="At least 6 characters">
       <label class="check"><input type="checkbox" required> I agree to the Terms of Use and Privacy Policy</label>
@@ -909,7 +907,7 @@ function pageAdmin() {
 
     <h2>Employer verification <span class="pill warn">${pendingEmp.length}</span></h2>
     <div class="card table-wrap"><table><thead><tr><th>Company</th><th>Email</th><th>Website</th><th></th></tr></thead><tbody>
-    ${pendingEmp.map((e) => `<tr><td>${esc(e.name)}</td><td>${esc(e.email)}</td><td>${esc(e.profile.website)}</td>
+    ${pendingEmp.map((e) => `<tr><td>${esc(e.name)}</td><td>${esc(e.email)}</td><td>${esc(e.profile.website) || '<span class="muted">Not provided</span>'}</td>
       <td class="actions"><button class="btn sm" onclick="verifyEmployer('${e.id}')">Verify</button></td></tr>`).join('') || '<tr><td colspan="4" class="muted">No pending employers.</td></tr>'}
     </tbody></table></div>
 
@@ -954,7 +952,9 @@ function render() {
   let html;
   switch (parts[0]) {
     case undefined: html = pageHome(); break;
-    case 'browse': html = pageBrowse(params); break;
+    case 'browse':
+      if (!canBrowse()) { go('#/dashboard'); return; }
+      html = pageBrowse(params); break;
     case 'job': html = pageJob(parts[1]); break;
     case 'login': html = pageLogin(); break;
     case 'signup': html = pageSignup(params); break;

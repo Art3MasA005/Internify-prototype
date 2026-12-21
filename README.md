@@ -60,7 +60,7 @@ npx serve .
 | Employer | employer@internify.com |
 | Admin | admin@internify.com |
 
-The login page has one-click demo buttons. "Reset demo data" in the footer restores the seed data.
+The login page no longer shows demo credentials; log in with the accounts above (the admin account cannot be created via sign-up). "Reset demo data" in the footer restores the seed data.
 
 ## Demo inbox (simulated email / SMS)
 No real mail or SMS gateway is connected. Every message the notification service would send (email verification,
