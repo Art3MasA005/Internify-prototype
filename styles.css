@@ -227,3 +227,10 @@ main > section { animation: rise .45s ease both; }
   .tracker { flex-direction: column; }
   .section { padding: 56px 0; }
 }
+
+/* server round-trips */
+.boot { padding: 120px 20px; text-align: center; color: var(--muted); font-size: 15px; }
+body.loading::before { content: ''; position: fixed; top: 0; left: 0; width: 40%; height: 3px; background: var(--primary-g); z-index: 100; animation: loadbar 1s ease-in-out infinite; }
+@keyframes loadbar { 0% { transform: translateX(-100%); } 100% { transform: translateX(260%); } }
+body.busy, body.busy * { cursor: progress; }
+body.busy .btn { opacity: .75; }

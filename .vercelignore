@@ -2,3 +2,5 @@ internify_app
 *.apk
 *.pdf
 .git
+.env
+.env.local

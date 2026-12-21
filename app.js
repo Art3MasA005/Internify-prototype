@@ -1,82 +1,59 @@
-// Internify clickable prototype: hash-routed single page app with a localStorage "backend".
-// The data layer (db / save / helpers) is the part that will be replaced by Laravel API calls.
+// Internify web app: hash-routed single-page app.
+// All data lives on the server (api/index.php: PHP + MySQL). `db` is a read-only snapshot of what the signed-in
+// user is allowed to see; every action calls the API, which returns a fresh snapshot.
 
-const DB_KEY = 'internify_db_v1';
-const SESSION_KEY = 'internify_session_v1';
+const API = '/api/index.php';
 
-let db = loadDb();
+let db = { meId: null, users: [], jobs: [], applications: [], reviews: [], reports: [], notifications: [], outbox: [], stats: { students: 0, verifiedEmployers: 0 } };
+let lastSync = 0;
 
-function loadDb() {
-  const raw = localStorage.getItem(DB_KEY);
-  if (raw) {
-    try { return migrate(JSON.parse(raw)); } catch (e) { /* fall through to seed */ }
-  }
-  const fresh = JSON.parse(JSON.stringify(SEED));
-  localStorage.setItem(DB_KEY, JSON.stringify(fresh));
-  return fresh;
+class ApiFail extends Error {
+  constructor(message, status) { super(message); this.status = status; }
 }
-// Older saved data (before outbox/reports/preferences existed) is upgraded in place.
-function migrate(d) {
-  d.outbox = d.outbox || [];
-  d.reports = d.reports || [];
-  d.users.forEach((u) => {
-    if (u.emailVerified === undefined) u.emailVerified = true;
-    u.phone = u.phone || '';
-    u.prefs = u.prefs || { email: true, sms: false };
-  });
-  return d;
+
+async function request(action, init) {
+  let res;
+  try { res = await fetch(`${API}?a=${action}`, { credentials: 'same-origin', cache: 'no-store', ...init }); }
+  catch (e) { throw new ApiFail('Cannot reach the server. Check your connection and try again.', 0); }
+  let data = null;
+  try { data = await res.json(); } catch (e) { /* not JSON */ }
+  if (!res.ok || !data || data.error) throw new ApiFail((data && data.error) || `Server error (${res.status}).`, res.status);
+  if (data.state) { db = data.state; lastSync = Date.now(); }
+  return data;
 }
-function save() { localStorage.setItem(DB_KEY, JSON.stringify(db)); }
+// api('state') is a GET; api('name', {…}) is a JSON POST. The X-Internify header blocks cross-site form posts (CSRF).
+const api = (action, body) => body === undefined
+  ? request(action)
+  : request(action, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Internify': '1' }, body: JSON.stringify(body) });
+const refresh = () => api('state');
+const uploadCv = (file) => request('cv_upload&name=' + encodeURIComponent(file.name),
+  { method: 'POST', headers: { 'Content-Type': 'application/pdf', 'X-Internify': '1' }, body: file });
+
+// Runs one user action at a time (ignores double clicks) and shows any server error as a toast.
+let busy = false;
+async function act(fn) {
+  if (busy) return;
+  busy = true;
+  document.body.classList.add('busy');
+  try { await fn(); }
+  catch (e) {
+    toast(e.message || 'Something went wrong.', e.status === 400 || e.status === 409 ? 'warn' : 'err');
+    if (e.status === 401) { await refresh().catch(() => {}); go('#/login'); } // session expired
+  } finally { busy = false; document.body.classList.remove('busy'); }
+}
+
 async function resetDemo() {
-  localStorage.removeItem(DB_KEY);
-  localStorage.removeItem(SESSION_KEY);
-  try { await clearFiles(); } catch (e) { /* ignore */ }
-  db = loadDb();
-  toast('Demo data has been reset.');
-  go('#/');
+  if (!confirm('Reset ALL demo data (users, posts, applications) for everyone?')) return;
+  act(async () => { await api('reset_demo', {}); toast('Demo data has been reset.'); go('#/'); });
 }
-
-// Uploaded CVs live in IndexedDB (too big for localStorage); the Laravel version will use file storage.
-function filesDb() {
-  return new Promise((res, rej) => {
-    const r = indexedDB.open('internify_files', 1);
-    r.onupgradeneeded = () => r.result.createObjectStore('files');
-    r.onsuccess = () => res(r.result);
-    r.onerror = () => rej(r.error);
-  });
-}
-// If IndexedDB is unavailable (private mode, embedded/sandboxed frames), CVs are kept in memory for this visit.
-const memFiles = new Map();
-async function fileOp(mode, fn) {
-  let conn;
-  try { conn = await filesDb(); } catch (e) { conn = null; }
-  if (!conn) {
-    const mem = {
-      put: (blob, key) => { memFiles.set(key, blob); return { result: key }; },
-      get: (key) => ({ result: memFiles.get(key) }),
-      clear: () => { memFiles.clear(); return { result: undefined }; },
-    };
-    return fn(mem).result;
-  }
-  return new Promise((res, rej) => {
-    const tx = conn.transaction('files', mode);
-    const req = fn(tx.objectStore('files'));
-    tx.oncomplete = () => { conn.close(); res(req.result); };
-    tx.onerror = () => { conn.close(); rej(tx.error); };
-  });
-}
-const putFile = (key, blob) => fileOp('readwrite', (s) => s.put(blob, key));
-const getFile = (key) => fileOp('readonly', (s) => s.get(key));
-const clearFiles = () => fileOp('readwrite', (s) => s.clear());
 
 // ---------- helpers ----------
 const $ = (sel) => document.querySelector(sel);
-const uid = (p) => p + Math.random().toString(36).slice(2, 9);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const userById = (id) => db.users.find((u) => u.id === id);
 const jobById = (id) => db.jobs.find((j) => j.id === id);
 const me = () => {
-  const u = userById(localStorage.getItem(SESSION_KEY));
+  const u = userById(db.meId);
   return u && !u.suspended ? u : null; // a suspended account is signed out immediately
 };
 const todayStr = () => new Date().toISOString().slice(0, 10);
@@ -94,21 +71,6 @@ function toast(msg, type = 'ok') {
   document.body.appendChild(t);
   setTimeout(() => t.classList.add('show'), 10);
   setTimeout(() => { t.classList.remove('show'); setTimeout(() => t.remove(), 300); }, 2600);
-}
-
-// Notification service: every in-app notification is also "delivered" by email (and SMS, if the user opted in).
-// Delivered messages land in db.outbox, which the Demo Inbox page shows. A real mail/SMS gateway replaces this later.
-function notify(userId, text, link) {
-  db.notifications.unshift({ id: uid('n'), userId, text, link, read: false, createdAt: Date.now() });
-  const u = userById(userId);
-  if (!u) return;
-  const prefs = u.prefs || {};
-  if (prefs.email) sendMessage('email', u.email, 'Internify notification', text, link);
-  if (prefs.sms && u.phone) sendMessage('sms', u.phone, '', text, link);
-}
-function sendMessage(channel, to, subject, text, link) {
-  db.outbox.unshift({ id: uid('m'), channel, to, subject, text, link: link || '', createdAt: Date.now() });
-  db.outbox.length = Math.min(db.outbox.length, 200);
 }
 
 // Rule-based recommendation (v1): 60% skill overlap + 25% preferred category + 15% location fit.
@@ -176,8 +138,7 @@ function footer() {
       <div class="socials"><span>f</span><span>x</span><span>in</span><span>ig</span></div></div>
     <div><h4>Quick Links</h4><a href="#/">Home</a>${canBrowse() ? '<a href="#/browse">Internships</a>' : ''}${me() ? '' : '<a href="#/login">Login</a><a href="#/signup">Register</a>'}<a href="#/outbox">Demo inbox (email/SMS)</a></div>
     <div><h4>Contact</h4><p>✉ contact@internify.example</p><p>☎ +880 1XXX-XXXXXX</p><p>📍 Dhaka, Bangladesh</p></div>
-  </div><div class="container foot-bottom">© ${new Date().getFullYear()} Internify. All rights reserved. ·
-    <a href="javascript:void(0)" onclick="resetDemo()">Reset demo data</a></div></footer>`;
+  </div><div class="container foot-bottom">© ${new Date().getFullYear()} Internify. All rights reserved.${me()?.role === 'admin' ? ' · <a href="javascript:void(0)" onclick="resetDemo()">Reset demo data</a>' : ''}</div></footer>`;
 }
 
 function jobCard(j) {
@@ -211,7 +172,7 @@ function pageHome() {
       <button class="btn">Search</button>
     </form>` : ''}
     <div class="hero-btns">${canBrowse() ? '<a class="btn white" href="#/browse">Browse Internships</a>' : '<a class="btn white" href="#/dashboard">Go to Dashboard</a>'}${me()?.role === 'admin' ? '' : `<a class="btn outline-white" href="${me()?.role === 'employer' ? '#/post' : '#/signup?role=employer'}">Post a Job</a>`}</div>
-    <div class="hero-stats"><div><b>${liveJobs().length}</b>Live opportunities</div><div><b>${db.users.filter((u) => u.role === 'employer' && u.verified).length}</b>Verified employers</div><div><b>${db.users.filter((u) => u.role === 'student').length}</b>Students</div></div>
+    <div class="hero-stats"><div><b>${liveJobs().length}</b>Live opportunities</div><div><b>${db.stats.verifiedEmployers}</b>Verified employers</div><div><b>${db.stats.students}</b>Students</div></div>
   </div></section>
 
   <section class="section"><div class="container">
@@ -339,14 +300,13 @@ function applyJob(jobId) {
   const u = requireRole('student'); if (!u) return;
   if (!requireVerifiedEmail(u)) return;
   if (!u.profile.resume) { toast('Please upload your CV in your profile first.', 'warn'); go('#/profile'); return; }
-  const j = jobById(jobId);
-  if (!j || j.status !== 'approved' || isExpired(j)) { toast('This post is no longer open.', 'warn'); render(); return; }
-  if (db.applications.some((a) => a.jobId === jobId && a.studentId === u.id)) { toast('You have already applied.', 'warn'); render(); return; }
-  db.applications.push({ id: uid('a'), jobId, studentId: u.id, cover: $('#cover').value.trim(), status: 'Applied', createdAt: Date.now() });
-  notify(j.employerId, `New application from ${u.name} for "${j.title}".`, `#/applicants/${j.id}`);
-  save();
-  toast('Application submitted successfully!');
-  render();
+  const cover = $('#cover').value.trim();
+  act(async () => {
+    try { await api('apply', { jobId, cover }); }
+    catch (e) { await refresh().catch(() => {}); render(); throw e; } // e.g. the post just closed: show the fresh state
+    toast('Application submitted successfully!');
+    render();
+  });
 }
 
 function pageLogin() {
@@ -362,20 +322,16 @@ function pageLogin() {
   </div></section>`;
 }
 
-function loginAs(user) {
-  if (user.suspended) { toast('This account is suspended. Contact support.', 'err'); return; }
-  localStorage.setItem(SESSION_KEY, user.id);
-  toast(`Welcome, ${user.name}!`);
-  go('#/dashboard');
-}
 function doLogin(e) {
   e.preventDefault();
-  const email = $('#l-email').value.trim().toLowerCase();
-  const user = db.users.find((u) => u.email.toLowerCase() === email && u.password === $('#l-pass').value);
-  if (!user) { toast('Invalid email or password.', 'err'); return; }
-  loginAs(user);
+  const email = $('#l-email').value.trim(), password = $('#l-pass').value;
+  act(async () => {
+    const r = await api('login', { email, password });
+    toast(`Welcome, ${r.name}!`);
+    go('#/dashboard');
+  });
 }
-function logout() { localStorage.removeItem(SESSION_KEY); toast('Logged out.'); go('#/'); }
+function logout() { act(async () => { await api('logout', {}); toast('Logged out.'); go('#/'); }); }
 
 function pageSignup(params) {
   const role = params.get('role') === 'employer' ? 'employer' : 'student';
@@ -402,50 +358,33 @@ function pageSignup(params) {
 
 function doSignup(e, role) {
   e.preventDefault();
-  const email = $('#s-email').value.trim().toLowerCase();
-  if (db.users.some((u) => u.email.toLowerCase() === email)) { toast('An account with this email already exists.', 'err'); return; }
-  const name = $('#s-name').value.trim();
-  const extra = $('#s-extra').value.trim();
-  const phone = $('#s-phone').value.trim();
-  if (phone && !/^\+?[0-9\s-]{7,15}$/.test(phone)) { toast('Please enter a valid mobile number.', 'err'); return; }
-  const user = {
-    id: uid('u'), role, name, email, password: $('#s-pass').value,
-    verified: role === 'student', suspended: false,
-    emailVerified: false, verifyToken: uid('v') + uid('v'), phone, prefs: { email: true, sms: !!phone },
-    profile: role === 'student'
-      ? { university: extra, department: '', year: '', location: 'Dhaka', skills: [], categories: [], bio: '', resume: '' }
-      : { website: extra, location: 'Dhaka', about: '' }
+  const body = {
+    role, name: $('#s-name').value.trim(), email: $('#s-email').value.trim(), extra: $('#s-extra').value.trim(),
+    phone: $('#s-phone').value.trim(), password: $('#s-pass').value
   };
-  db.users.push(user);
-  if (role === 'employer') {
-    db.users.filter((u) => u.role === 'admin').forEach((a) => notify(a.id, `New employer "${name}" is waiting for verification.`, '#/admin'));
-  }
-  sendVerificationEmail(user);
-  save();
-  localStorage.setItem(SESSION_KEY, user.id);
-  toast('Account created! Verify your email using the link in the demo inbox.');
-  go(role === 'student' ? '#/profile' : '#/dashboard');
+  if (body.phone && !/^\+?[0-9\s-]{7,15}$/.test(body.phone)) { toast('Please enter a valid mobile number.', 'err'); return; }
+  act(async () => {
+    await api('signup', body);
+    toast('Account created! Verify your email using the link in the demo inbox.');
+    go(role === 'student' ? '#/profile' : '#/dashboard');
+  });
 }
 
-function sendVerificationEmail(user) {
-  user.verifyToken = user.verifyToken || uid('v') + uid('v');
-  sendMessage('email', user.email, 'Verify your Internify email',
-    `Hi ${user.name}, please confirm your email address to start using Internify.`, `#/verify/${user.verifyToken}`);
-}
 function resendVerification() {
-  const u = me(); if (!u) return;
-  sendVerificationEmail(u); save();
-  toast('Verification email sent. Open the demo inbox.');
-  go('#/outbox');
+  act(async () => { await api('resend_verification', {}); toast('Verification email sent. Open the demo inbox.'); go('#/outbox'); });
 }
-function pageVerify(token) {
-  const u = db.users.find((x) => x.verifyToken && x.verifyToken === token);
-  if (!u) return `<section class="page auth"><div class="card auth-card"><h1>Link not valid</h1><p class="muted">This verification link is invalid or was already used.</p><a class="btn block" href="#/login">Go to login</a></div></section>`;
-  u.emailVerified = true; u.verifyToken = '';
-  notify(u.id, 'Your email address has been verified.', '#/dashboard');
-  save();
-  return `<section class="page auth"><div class="card auth-card"><h1>Email verified ✔</h1><p class="muted">Thanks, ${esc(u.name)}. Your email address is confirmed.</p>
-    <a class="btn block" href="${me() ? '#/dashboard' : '#/login'}">${me() ? 'Go to dashboard' : 'Log in'}</a></div></section>`;
+const authCard = (title, body, btn) => `<section class="page auth"><div class="card auth-card"><h1>${title}</h1>${body}${btn || ''}</div></section>`;
+// Verification links are opened by the router: ask the server, then show the result.
+async function verifyFlow(token) {
+  const hash = location.hash;
+  paint(authCard('Verifying…', '<p class="muted">Confirming your email address.</p>'));
+  let r = { ok: false };
+  try { r = await api('verify', { token }); if (r.ok) await refresh(); } catch (e) { /* shown as invalid link */ }
+  if (location.hash !== hash) return;
+  const u = me();
+  paint(r.ok
+    ? authCard('Email verified ✔', `<p class="muted">Thanks, ${esc(r.name)}. Your email address is confirmed.</p>`, `<a class="btn block" href="${u ? '#/dashboard' : '#/login'}">${u ? 'Go to dashboard' : 'Log in'}</a>`)
+    : authCard('Link not valid', '<p class="muted">This verification link is invalid or was already used.</p>', '<a class="btn block" href="#/login">Go to login</a>'));
 }
 
 function pageForgot() {
@@ -457,47 +396,49 @@ function pageForgot() {
 }
 function doForgot(e) {
   e.preventDefault();
-  const email = $('#fp-email').value.trim().toLowerCase();
-  const u = db.users.find((x) => x.email.toLowerCase() === email);
-  if (u) {
-    u.resetToken = uid('r') + uid('r'); u.resetExp = Date.now() + 30 * 60 * 1000;
-    sendMessage('email', u.email, 'Reset your Internify password', 'Use this link within 30 minutes to choose a new password.', `#/reset/${u.resetToken}`);
-    save();
-  }
-  // Same answer whether or not the email exists, so accounts cannot be probed.
-  toast('If that email is registered, a reset link has been sent. Check the demo inbox.');
-  go('#/outbox');
+  const email = $('#fp-email').value.trim();
+  act(async () => {
+    await api('forgot', { email });
+    await refresh(); // the reset link now sits in the demo inbox
+    // Same answer whether or not the email exists, so accounts cannot be probed.
+    toast('If that email is registered, a reset link has been sent. Check the demo inbox.');
+    go('#/outbox');
+  });
 }
-function pageReset(token) {
-  const u = db.users.find((x) => x.resetToken && x.resetToken === token && x.resetExp > Date.now());
-  if (!u) return `<section class="page auth"><div class="card auth-card"><h1>Link expired</h1><p class="muted">This reset link is invalid or has expired.</p><a class="btn block" href="#/forgot">Request a new link</a></div></section>`;
-  return `<section class="page auth"><div class="card auth-card"><h1>Choose a new password</h1>
-    <form onsubmit="doReset(event,'${token}')">
-      <label>New password</label><input id="rp-pass" type="password" minlength="6" required>
-      <label>Confirm password</label><input id="rp-pass2" type="password" minlength="6" required>
-      <button class="btn block">Update password</button></form></div></section>`;
+async function resetFlow(token) {
+  const hash = location.hash;
+  paint(authCard('Checking link…', '<p class="muted">One moment.</p>'));
+  let valid = false;
+  try { valid = (await api('reset_check', { token })).ok; } catch (e) { /* treated as expired */ }
+  if (location.hash !== hash) return;
+  paint(valid
+    ? `<section class="page auth"><div class="card auth-card"><h1>Choose a new password</h1>
+        <form onsubmit="doReset(event,'${esc(token)}')">
+          <label>New password</label><input id="rp-pass" type="password" minlength="6" required>
+          <label>Confirm password</label><input id="rp-pass2" type="password" minlength="6" required>
+          <button class="btn block">Update password</button></form></div></section>`
+    : authCard('Link expired', '<p class="muted">This reset link is invalid or has expired.</p>', '<a class="btn block" href="#/forgot">Request a new link</a>'));
 }
 function doReset(e, token) {
   e.preventDefault();
-  const u = db.users.find((x) => x.resetToken === token && x.resetExp > Date.now());
-  if (!u) { toast('This link has expired.', 'err'); go('#/forgot'); return; }
-  if ($('#rp-pass').value !== $('#rp-pass2').value) { toast('Passwords do not match.', 'err'); return; }
-  u.password = $('#rp-pass').value; u.resetToken = ''; u.resetExp = 0;
-  save();
-  toast('Password updated. Please log in.');
-  go('#/login');
+  const password = $('#rp-pass').value;
+  if (password !== $('#rp-pass2').value) { toast('Passwords do not match.', 'err'); return; }
+  act(async () => {
+    try { await api('reset', { token, password }); }
+    catch (err) { if (err.status === 410) go('#/forgot'); throw err; }
+    toast('Password updated. Please log in.');
+    go('#/login');
+  });
 }
 
 // Demo inbox: shows every simulated email/SMS the notification service "sent".
 function pageOutbox() {
   const u = me();
-  const list = db.outbox.slice().sort((a, b) => b.createdAt - a.createdAt);
-  const mine = u ? list.filter((m) => m.to === u.email || (u.phone && m.to === u.phone)) : [];
-  const rows = (u ? mine : list);
+  const rows = db.outbox.slice().sort((a, b) => b.createdAt - a.createdAt); // the server already limits this to what you may see
   return `<section class="page"><div class="container narrow">
     <h1>Demo inbox</h1>
     <p class="muted">Internify's real email/SMS gateway is not connected in this prototype, so every message the system would send appears here.
-      ${u ? 'Showing messages sent to you.' : 'Log in to see only your own messages.'}</p>
+      ${u ? 'Showing messages sent to you.' : 'You are not logged in, so only recent verification and password-reset links are shown. Log in to see your own messages.'}</p>
     ${rows.map((m) => `<div class="card msg"><div class="msg-head"><span class="pill ${m.channel === 'sms' ? 'p-pending' : 'p-approved'}">${m.channel === 'sms' ? '💬 SMS' : '✉ Email'}</span>
         <small class="muted">to ${esc(m.to)} · ${fmtDate(m.createdAt)}</small></div>
       ${m.subject ? `<h3>${esc(m.subject)}</h3>` : ''}<p>${esc(m.text)}</p>
@@ -540,7 +481,7 @@ function pageProfile() {
         <label>Skills</label>${chipPicker('p-skills', SKILLS, p.skills)}
         <label>Interested categories</label>${chipPicker('p-cats', CATEGORIES, p.categories)}
         <label>Short bio</label><textarea id="p-bio" rows="3">${esc(p.bio)}</textarea>
-        <label>Resume / CV (PDF, max 5 MB)</label>
+        <label>Resume / CV (PDF, max 4 MB)</label>
         <div class="upload"><input id="p-cv" type="file" accept="application/pdf"><span>Current: <b>${esc(p.resume || 'none')}</b>
           ${p.resume ? `<a href="javascript:void(0)" onclick="viewCv('${u.id}')">view</a>` : ''}</span></div>
         ${prefsFields(u)}
@@ -564,43 +505,54 @@ function pageProfile() {
     ${u.role === 'employer' ? `<p><a href="#/company/${u.id}">View public company page →</a></p><h2>Reviews from students</h2>${reviewsList(u.id)}` : ''}</div></div></section>`;
 }
 
-async function saveProfile(e) {
+function saveProfile(e) {
   e.preventDefault();
   const u = me();
   const phone = $('#p-phone').value.trim();
   if (phone && !/^\+?[0-9\s-]{7,15}$/.test(phone)) { toast('Please enter a valid mobile number.', 'err'); return; }
   if ($('#p-ps').checked && !phone) { toast('Add a mobile number to receive SMS alerts.', 'warn'); return; }
-  u.name = $('#p-name').value.trim();
-  u.phone = phone;
-  u.prefs = { email: $('#p-pe').checked, sms: $('#p-ps').checked };
+  const body = { name: $('#p-name').value.trim(), phone, prefs: { email: $('#p-pe').checked, sms: $('#p-ps').checked }, location: $('#p-loc')?.value };
+  let file = null;
   if (u.role === 'student') {
-    Object.assign(u.profile, {
+    Object.assign(body, {
       university: $('#p-uni').value.trim(), department: $('#p-dept').value.trim(), year: $('#p-year').value.trim(),
-      location: $('#p-loc').value, skills: pickedChips('p-skills'), categories: pickedChips('p-cats'), bio: $('#p-bio').value.trim()
+      skills: pickedChips('p-skills'), categories: pickedChips('p-cats'), bio: $('#p-bio').value.trim()
     });
-    const file = $('#p-cv').files[0];
+    file = $('#p-cv').files[0] || null;
     if (file) {
       if (file.type !== 'application/pdf' && !/\.pdf$/i.test(file.name)) { toast('CV must be a PDF file.', 'err'); return; }
-      if (file.size > 5 * 1024 * 1024) { toast('CV must be smaller than 5 MB.', 'err'); return; }
-      try { await putFile('cv:' + u.id, file); } catch (err) { toast('Could not store the CV file.', 'err'); return; }
-      u.profile.resume = file.name;
+      if (file.size > MAX_CV_BYTES) { toast('CV must be smaller than 4 MB.', 'err'); return; }
     }
   } else if (u.role === 'employer') {
-    Object.assign(u.profile, { website: $('#p-web').value.trim(), location: $('#p-loc').value, about: $('#p-about').value.trim() });
+    Object.assign(body, { website: $('#p-web').value.trim(), about: $('#p-about').value.trim() });
   }
-  save();
-  toast('Profile saved.');
-  render();
+  act(async () => {
+    if (file) await uploadCv(file);
+    await api('profile_save', body);
+    toast('Profile saved.');
+    render();
+  });
 }
+
+const MAX_CV_BYTES = 4 * 1024 * 1024; // Vercel serverless functions accept request bodies up to 4.5 MB
 
 async function viewCv(studentId) {
   const s = userById(studentId);
-  let blob = null;
-  try { blob = await getFile('cv:' + studentId); } catch (e) { /* no file */ }
-  if (!blob) { toast(`${s.profile.resume || 'No CV'} is sample data. Upload a PDF in the profile to preview it.`, 'warn'); return; }
-  const url = URL.createObjectURL(blob);
-  window.open(url, '_blank');
-  setTimeout(() => URL.revokeObjectURL(url), 60000);
+  const win = window.open('', '_blank'); // open now (inside the click) so pop-up blockers allow it
+  try {
+    const res = await fetch(`${API}?a=cv&id=${encodeURIComponent(studentId)}`, { credentials: 'same-origin' });
+    if (!res.ok) {
+      const d = await res.json().catch(() => ({}));
+      throw new ApiFail(d.error || `Could not load the CV (${res.status}).`, res.status);
+    }
+    const url = URL.createObjectURL(await res.blob());
+    if (win) win.location.href = url; else window.open(url, '_blank');
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+  } catch (e) {
+    if (win) win.close();
+    if (e.status === 404) toast(`${s?.profile.resume || 'No CV'} is sample data. Upload a PDF in the profile to preview it.`, 'warn');
+    else toast(e.message || 'Could not load the CV.', 'err');
+  }
 }
 
 function statBox(n, label) { return `<div class="card stat"><b>${n}</b><span>${label}</span></div>`; }
@@ -681,42 +633,24 @@ function submitPost(e, jobId) {
   if (!skills.length) { toast('Please select at least one required skill.', 'warn'); return; }
   if ($('#j-dead').value < todayStr()) { toast('Deadline must be today or later.', 'warn'); return; }
   const fields = {
-    title: $('#j-title').value.trim(), type: $('#j-type').value, category: $('#j-cat').value,
+    jobId, title: $('#j-title').value.trim(), type: $('#j-type').value, category: $('#j-cat').value,
     location: $('#j-loc').value, stipend: $('#j-stipend').value.trim(), duration: $('#j-dur').value.trim(),
     deadline: $('#j-dead').value, skills, description: $('#j-desc').value.trim()
   };
-  let job = jobId ? jobById(jobId) : null;
-  if (job && job.employerId !== u.id) return;
-  if (job) Object.assign(job, fields, { status: 'pending' });
-  else { job = { id: uid('j'), employerId: u.id, ...fields, status: 'pending', createdAt: Date.now() }; db.jobs.push(job); }
-  db.users.filter((a) => a.role === 'admin').forEach((a) => notify(a.id, `${jobId ? 'Updated post' : 'New post'} "${job.title}" by ${u.name} needs approval.`, '#/admin'));
-  save();
-  toast(jobId ? 'Changes saved. The post is back in review.' : 'Post submitted! It will go live after admin approval.');
-  go('#/dashboard');
+  act(async () => {
+    await api('job_save', fields);
+    toast(jobId ? 'Changes saved. The post is back in review.' : 'Post submitted! It will go live after admin approval.');
+    go('#/dashboard');
+  });
 }
 
+// Employers can close / reopen their own posts; admins approve, reject or take down. The server enforces the rules.
 function setJobStatus(jobId, status) {
-  const u = me();
-  const j = jobById(jobId);
-  if (!u || !j || !(u.role === 'admin' || u.id === j.employerId)) return;
-  if (u.role === 'employer' && !['closed', 'approved'].includes(status)) return; // employers may only close/reopen
-  if (u.role === 'employer' && status === 'approved' && (j.status !== 'closed' || isExpired(j))) { toast('Edit the post (new deadline) to reopen it.', 'warn'); return; }
-  if (u.role === 'admin' && status === 'approved' && !userById(j.employerId).verified) { toast('Verify this employer before approving their posts.', 'warn'); return; }
-  j.status = status;
-  if (status === 'rejected') db.reports.filter((r) => r.jobId === j.id && r.status === 'open').forEach((r) => { r.status = 'actioned'; });
-  if (status === 'approved') {
-    notify(j.employerId, `Your post "${j.title}" is now live.`, `#/job/${j.id}`);
-    // Notify students whose profile matches the new post.
-    db.users.filter((s) => s.role === 'student' && !s.suspended).forEach((s) => {
-      const m = matchScore(s, j);
-      if (m >= MATCH_THRESHOLD) notify(s.id, `New match: "${j.title}" at ${userById(j.employerId).name} (${m}% match).`, `#/job/${j.id}`);
-    });
-  } else if (status === 'rejected') {
-    notify(j.employerId, `Your post "${j.title}" was not approved. Please review our posting guidelines.`, '#/dashboard');
-  }
-  save();
-  toast(`Post ${status}.`);
-  render();
+  act(async () => {
+    await api('job_status', { jobId, status });
+    toast(`Post ${status}.`);
+    render();
+  });
 }
 
 function pageApplicants(jobId) {
@@ -753,14 +687,11 @@ function pageApplicants(jobId) {
 }
 
 function setAppStatus(appId, status) {
-  const a = db.applications.find((x) => x.id === appId);
-  const j = a && jobById(a.jobId);
-  if (!j || j.employerId !== me()?.id) return;
-  a.status = status;
-  notify(a.studentId, `Your application for "${j.title}" was ${status.toLowerCase()}.`, '#/applications');
-  save();
-  toast(`Application ${status.toLowerCase()}. The student has been notified.`);
-  render();
+  act(async () => {
+    await api('app_status', { appId, status });
+    toast(`Application ${status.toLowerCase()}. The student has been notified.`);
+    render();
+  });
 }
 
 function pageApplications() {
@@ -791,12 +722,7 @@ function pageApplications() {
 
 function withdrawApp(appId) {
   if (!confirm('Withdraw this application?')) return;
-  const a = db.applications.find((x) => x.id === appId);
-  if (!a || a.studentId !== me()?.id) return;
-  const j = jobById(a.jobId);
-  db.applications = db.applications.filter((x) => x.id !== appId);
-  notify(j.employerId, `${me().name} withdrew their application for "${j.title}".`, `#/applicants/${j.id}`);
-  save(); toast('Application withdrawn.'); render();
+  act(async () => { await api('withdraw', { appId }); toast('Application withdrawn.'); render(); });
 }
 
 function openReview(appId, toId) {
@@ -816,10 +742,11 @@ function openReview(appId, toId) {
   m.querySelector('#rv-cancel').onclick = () => m.remove();
   m.querySelector('#rv-save').onclick = () => {
     if (!chosen) { toast('Please choose 1–5 stars.', 'warn'); return; }
-    const u = me();
-    db.reviews.push({ id: uid('r'), fromId: u.id, toId, applicationId: appId, stars: chosen, comment: m.querySelector('#rv-comment').value.trim(), createdAt: Date.now() });
-    notify(toId, `${u.name} rated you ${chosen}★.`, '#/profile');
-    save(); m.remove(); toast('Thanks for your rating!'); render();
+    const comment = m.querySelector('#rv-comment').value.trim();
+    act(async () => {
+      await api('review', { applicationId: appId, stars: chosen, comment });
+      m.remove(); toast('Thanks for your rating!'); render();
+    });
   };
 }
 
@@ -830,8 +757,10 @@ function pageNotifications() {
     <h1>Notifications</h1>
     ${list.map((n) => `<a class="card notif ${n.read ? '' : 'unread'}" href="${n.link}"><span>${esc(n.text)}</span><small class="muted">${fmtDate(n.createdAt)}</small></a>`).join('') || '<div class="empty">No notifications yet.</div>'}
   </div></section>`;
-  list.forEach((n) => { n.read = true; });
-  save();
+  if (list.some((n) => !n.read)) { // mark as read on the server; the page above was already built with the unread styling
+    list.forEach((n) => { n.read = true; });
+    api('notifications_read', {}).catch(() => {});
+  }
   return html;
 }
 
@@ -848,16 +777,16 @@ function reportJob(jobId) {
   document.body.appendChild(m);
   m.querySelector('#rp-cancel').onclick = () => m.remove();
   m.querySelector('#rp-send').onclick = () => {
-    db.reports.unshift({ id: uid('rp'), jobId, reporterId: u.id, reason: m.querySelector('#rp-reason').value, note: m.querySelector('#rp-note').value.trim(), status: 'open', createdAt: Date.now() });
-    db.users.filter((a) => a.role === 'admin').forEach((a) => notify(a.id, `A post was reported: "${jobById(jobId).title}".`, '#/admin'));
-    save(); m.remove(); toast('Thanks. Our admin team will review this post.');
+    const reason = m.querySelector('#rp-reason').value, note = m.querySelector('#rp-note').value.trim();
+    act(async () => { await api('report', { jobId, reason, note }); m.remove(); toast('Thanks. Our admin team will review this post.'); });
   };
 }
 function resolveReport(id, action) {
-  const r = db.reports.find((x) => x.id === id);
-  if (!r) return;
-  if (action === 'remove') { setJobStatus(r.jobId, 'rejected'); return; }
-  r.status = 'dismissed'; save(); toast('Report dismissed.'); render();
+  act(async () => {
+    await api('report_resolve', { reportId: id, action });
+    toast(action === 'remove' ? 'Post removed.' : 'Report dismissed.');
+    render();
+  });
 }
 
 function pageCompany(id) {
@@ -933,15 +862,10 @@ function pageAdmin() {
 }
 
 function verifyEmployer(id) {
-  const e = userById(id);
-  e.verified = true;
-  notify(e.id, 'Your company has been verified. Your posts can now go live.', '#/dashboard');
-  save(); toast(`${e.name} verified.`); render();
+  act(async () => { const r = await api('verify_employer', { userId: id }); toast(`${r.name} verified.`); render(); });
 }
 function toggleSuspend(id) {
-  const x = userById(id);
-  x.suspended = !x.suspended;
-  save(); toast(`${x.name} ${x.suspended ? 'suspended' : 'reactivated'}.`); render();
+  act(async () => { const r = await api('toggle_suspend', { userId: id }); toast(`${r.name} ${r.suspended ? 'suspended' : 'reactivated'}.`); render(); });
 }
 
 // ---------- router ----------
@@ -964,8 +888,8 @@ function render() {
     case 'edit': html = pagePost(parts[1]); break;
     case 'company': html = pageCompany(parts[1]); break;
     case 'forgot': html = pageForgot(); break;
-    case 'reset': html = pageReset(parts[1]); break;
-    case 'verify': html = pageVerify(parts[1]); break;
+    case 'reset': resetFlow(parts[1]); return;
+    case 'verify': verifyFlow(parts[1]); return;
     case 'outbox': html = pageOutbox(); break;
     case 'applicants': html = pageApplicants(parts[1]); break;
     case 'applications': html = pageApplications(); break;
@@ -974,10 +898,30 @@ function render() {
     default: html = '<section class="page"><div class="container"><div class="empty">Page not found. <a href="#/">Go home</a></div></div></section>';
   }
   if (html === '') return; // a redirect already happened
-  $('#app').innerHTML = navbar() + `<main>${html}</main>` + footer();
+  paint(html);
   if (parts[0] === 'browse') applyFilters();
+}
+function paint(html) {
+  $('#app').innerHTML = navbar() + `<main>${html}</main>` + footer();
   window.scrollTo(0, 0);
 }
 
-window.addEventListener('hashchange', render);
-window.addEventListener('DOMContentLoaded', render);
+// Every navigation re-reads the data from the server (unless an action just did), then draws the page.
+let navSeq = 0;
+async function navigate() {
+  const seq = ++navSeq;
+  if (Date.now() - lastSync > 1500) {
+    document.body.classList.add('loading');
+    try { await refresh(); }
+    catch (e) { if (seq === navSeq) showFatal(e); return; }
+    finally { if (seq === navSeq) document.body.classList.remove('loading'); }
+  }
+  if (seq === navSeq) render();
+}
+function showFatal(e) {
+  $('#app').innerHTML = `<div class="container"><div class="card empty" style="margin:80px auto;max-width:520px"><h2>Cannot load Internify</h2>
+    <p>${esc(e.message)}</p><button class="btn" onclick="navigate()">Try again</button></div></div>`;
+}
+
+window.addEventListener('hashchange', navigate);
+window.addEventListener('DOMContentLoaded', () => { $('#app').innerHTML = '<div class="boot">Loading Internify…</div>'; navigate(); });
